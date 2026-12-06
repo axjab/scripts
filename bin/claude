@@ -1,0 +1,201 @@
+#!/bin/bash
+
+# workshop-claude — pick a workspace inside the workshop container, then run claude in it
+# usage: workshop-claude [debug]
+#
+# Remembers past selections (most recent first) under $XDG_STATE_HOME.
+# Choosing "new workspace" opens a directory picker inside the container.
+
+if [[ "${1:-}" == 'debug' ]]; then shift ; set -x ; fi
+
+set -o pipefail
+set -u
+
+# ── settings ────────────────────────────────────────────────────────────────
+
+DOCKER_BIN="docker"                          # docker CLI (aliases like `d` don't exist in scripts)
+CONTAINER="workshop"                         # container to exec into
+CONTAINER_CMD="claude"                       # command to run inside the container
+BROWSE_ROOT="/workspace"                     # where the picker starts inside the container
+SHOW_HIDDEN=false                            # list dot-directories in the picker
+
+NEW_LABEL="new workspace"                    # menu entry that opens the picker
+PICK_USE_LABEL="✓ use this folder"           # picker: select the current folder
+PICK_UP_LABEL="↑ .."                         # picker: go to parent folder
+PICK_MKDIR_LABEL="+ new folder here"         # picker: create a folder in the container
+MAX_HISTORY=10                               # how many past workspaces to remember
+
+APP_NAME="workshop-claude"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$APP_NAME"
+HISTORY_FILE="$STATE_DIR/workspaces"
+
+NET_CHECK_URL="https://api.anthropic.com"    # host claude needs to reach
+NET_TIMEOUT=5                                # seconds
+
+DEPENDENCIES=(gum curl "$DOCKER_BIN")
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+
+bail() {
+    gum style --foreground 1 "✗ $1" >&2
+    exit 1
+}
+
+info() {
+    gum style --foreground 4 "→ $1"
+}
+
+success() {
+    gum style --foreground 2 "✓ $1"
+}
+
+warn() {
+    gum style --foreground 3 "⚠ $1" >&2
+}
+
+in_container() {
+    "$DOCKER_BIN" exec "$CONTAINER" "$@"
+}
+
+# ── dependency check ─────────────────────────────────────────────────────────
+
+command -v gum &>/dev/null || { echo "✗ gum is not installed." >&2; exit 1; }
+for dep in "${DEPENDENCIES[@]}"; do
+    command -v "$dep" &>/dev/null || bail "$dep is not installed."
+done
+
+[[ -t 0 && -t 1 ]] || bail "$APP_NAME needs an interactive terminal."
+
+# ── internet ─────────────────────────────────────────────────────────────────
+
+gum spin --title "Checking internet connection..." -- \
+    curl --silent --output /dev/null --max-time "$NET_TIMEOUT" "$NET_CHECK_URL" \
+    || bail "No internet connection (could not reach $NET_CHECK_URL)."
+
+# ── docker & container ───────────────────────────────────────────────────────
+
+"$DOCKER_BIN" info &>/dev/null \
+    || bail "Docker is not running, or you lack permission to talk to it."
+
+RUNNING=$("$DOCKER_BIN" container inspect --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null) \
+    || bail "Container '$CONTAINER' does not exist."
+
+if [[ "$RUNNING" != "true" ]]; then
+    warn "Container '$CONTAINER' is not running."
+    gum confirm "Start '$CONTAINER' now?" || bail "Container '$CONTAINER' is not running."
+    gum spin --title "Starting $CONTAINER..." -- "$DOCKER_BIN" start "$CONTAINER" >/dev/null \
+        || bail "Failed to start '$CONTAINER'."
+    success "Started '$CONTAINER'."
+fi
+
+# ── history ──────────────────────────────────────────────────────────────────
+
+mkdir -p "$STATE_DIR" || bail "Cannot create $STATE_DIR."
+touch "$HISTORY_FILE"  || bail "Cannot write $HISTORY_FILE."
+
+mapfile -t HISTORY < <(grep -v '^[[:space:]]*$' "$HISTORY_FILE")
+
+# grep exits 1 when nothing is left after filtering (e.g. empty history);
+# that is not an error here, so don't let pipefail treat it as one.
+without() {
+    grep -vxF -- "$1" "$HISTORY_FILE" || true
+}
+
+remember() {
+    local dir="$1"
+    if ! { echo "$dir"; without "$dir"; } \
+            | head -n "$MAX_HISTORY" > "$HISTORY_FILE.tmp" \
+        || ! mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"; then
+        warn "Could not save workspace history to $HISTORY_FILE."
+    fi
+}
+
+forget() {
+    local dir="$1"
+    without "$dir" > "$HISTORY_FILE.tmp" \
+        && mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+}
+
+# ── picker (browses the container, renders on the host) ──────────────────────
+#
+# The UI runs here; the container is only asked for one directory listing at a
+# time (non-interactive exec, no tty, no host env). Nothing needs installing in
+# the jail and only directory names cross the boundary.
+
+join_path() {
+    [[ "$1" == "/" ]] && echo "/$2" || echo "$1/$2"
+}
+
+list_subdirs() {
+    local dir="$1" path name
+    in_container find "$dir" -mindepth 1 -maxdepth 1 -type d 2>/dev/null \
+        | while IFS= read -r path; do
+            name="${path##*/}"
+            [[ "$SHOW_HIDDEN" != true && "$name" == .* ]] && continue
+            echo "$name/"
+        done \
+        | sort
+}
+
+pick_new_workspace() {
+    local cwd="$BROWSE_ROOT" choice name
+    local -a entries
+
+    in_container test -d "$cwd" || cwd="/"
+
+    while true; do
+        entries=("$PICK_USE_LABEL" "$PICK_MKDIR_LABEL")
+        [[ "$cwd" != "/" ]] && entries+=("$PICK_UP_LABEL")
+        mapfile -t -O "${#entries[@]}" entries < <(list_subdirs "$cwd")
+
+        choice=$(printf '%s\n' "${entries[@]}" \
+            | gum filter --header "$CONTAINER:$cwd" \
+                --placeholder "Type to search, enter to open...") \
+            || return 1
+
+        case "$choice" in
+            "$PICK_USE_LABEL")
+                echo "$cwd"
+                return 0
+                ;;
+            "$PICK_UP_LABEL")
+                cwd=$(dirname "$cwd")
+                ;;
+            "$PICK_MKDIR_LABEL")
+                name=$(gum input --header "New folder in $CONTAINER:$cwd" \
+                    --placeholder "folder name") || continue
+                [[ -n "$name" && "$name" != */* && "$name" != "." && "$name" != ".." ]] \
+                    || { warn "Invalid folder name."; continue; }
+                in_container mkdir -- "$(join_path "$cwd" "$name")" \
+                    || { warn "Could not create '$name'."; continue; }
+                cwd=$(join_path "$cwd" "$name")
+                ;;
+            *)
+                cwd=$(join_path "$cwd" "${choice%/}")
+                ;;
+        esac
+    done
+}
+
+# ── choose ───────────────────────────────────────────────────────────────────
+
+CHOICE=$(gum choose --header "Which workspace?" "${HISTORY[@]}" "$NEW_LABEL") \
+    || bail "No workspace selected."
+
+if [[ "$CHOICE" == "$NEW_LABEL" ]]; then
+    WORKSPACE=$(pick_new_workspace) || bail "No workspace selected."
+else
+    WORKSPACE="$CHOICE"
+fi
+
+if ! in_container test -d "$WORKSPACE"; then
+    [[ "$CHOICE" != "$NEW_LABEL" ]] && forget "$WORKSPACE"
+    bail "'$WORKSPACE' is not a directory in '$CONTAINER'."
+fi
+
+remember "$WORKSPACE"
+
+# ── launch ───────────────────────────────────────────────────────────────────
+
+info "Launching $CONTAINER_CMD in $CONTAINER:$WORKSPACE"
+exec "$DOCKER_BIN" exec -it -w "$WORKSPACE" "$CONTAINER" "$CONTAINER_CMD"
