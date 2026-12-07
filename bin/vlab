@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+#
+# vlab — enter the virtual lab or launch tools inside it.
+#
+# Usage:
+#   vlab              Enter interactive bash
+#   vlab bash         Enter interactive bash
+#   vlab claude       Launch Claude
+#   vlab opencode     Launch OpenCode
+#   vlab help         Show help
+#
+
+set -euo pipefail
+
+DOCKER_BIN="docker"
+CONTAINER="vlab"
+
+usage() {
+    cat <<'EOF'
+vlab — Virtual Lab CLI
+
+Usage:
+  vlab              Enter the container
+  vlab bash         Enter interactive bash
+  vlab claude       Launch Claude
+  vlab opencode     Launch OpenCode
+  vlab help         Show this help
+
+Examples:
+  vlab
+  vlab claude
+  vlab opencode
+EOF
+}
+
+die() {
+    echo "vlab: $*" >&2
+    exit 1
+}
+
+# Check Docker
+command -v "$DOCKER_BIN" >/dev/null 2>&1 \
+    || die "docker is not installed."
+
+# Check container
+RUNNING=$("$DOCKER_BIN" inspect \
+    --format '{{.State.Running}}' "$CONTAINER" 2>/dev/null) \
+    || die "Container '$CONTAINER' does not exist."
+
+[[ "$RUNNING" == "true" ]] \
+    || die "Container '$CONTAINER' is not running."
+
+# Dispatch
+case "${1:-bash}" in
+    bash|shell|enter)
+        shift || true
+        exec "$DOCKER_BIN" exec -it "$CONTAINER" bash "$@"
+        ;;
+
+    claude)
+        shift
+        exec "$DOCKER_BIN" exec -it "$CONTAINER" \
+            bash -ic 'exec claude "$@"' _ "$@"
+        ;;
+
+    opencode)
+        shift
+        exec "$DOCKER_BIN" exec -it "$CONTAINER" \
+            bash -ic 'exec opencode "$@"' _ "$@"
+        ;;
+
+    help|-h|--help)
+        usage
+        ;;
+
+    *)
+        usage >&2
+        die "Unknown command: $1"
+        ;;
+esac
+
