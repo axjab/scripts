@@ -198,4 +198,5 @@ remember "$WORKSPACE"
 # ── launch ───────────────────────────────────────────────────────────────────
 
 info "Launching $CONTAINER_CMD in $CONTAINER:$WORKSPACE"
-exec "$DOCKER_BIN" exec -it -w "$WORKSPACE" "$CONTAINER" "$CONTAINER_CMD"
+# exec "$DOCKER_BIN" exec -it -w "$WORKSPACE" "$CONTAINER" "$CONTAINER_CMD"
+exec "$DOCKER_BIN" exec -it -w "$WORKSPACE" "$CONTAINER" bash -ic 'exec claude'
